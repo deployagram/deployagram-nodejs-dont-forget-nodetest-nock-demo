@@ -3,8 +3,11 @@ import assert from 'node:assert/strict';
 import { after, afterEach, before, beforeEach, describe, it } from 'node:test';
 import nock from 'nock';
 import { SchemaRegistry } from '@kafkajs/confluent-schema-registry';
+import { recordConsumedMessages } from '@deployagram/kafkajs';
+import { DiagramLoggerClient } from '@deployagram/logger-client';
+import { recordNock, type NockRecorder } from '@deployagram/nock';
 import type { StartedKafkaContainer } from '@testcontainers/kafka';
-import { Network, type StartedNetwork, type StartedTestContainer } from 'testcontainers';
+import type { StartedTestContainer } from 'testcontainers';
 import { startApplication, type RunningApplication } from '../src/app.js';
 import {
   brokersOf,
@@ -16,15 +19,19 @@ import {
   waitUntilBrokerReady,
 } from './support/kafka.js';
 import {
+  networkSchemaRegistryUrlOf,
   registerSuggestionSchema,
   schemaRegistryUrlOf,
   startSchemaRegistry,
 } from './support/schema-registry.js';
+import { useDeployagram } from './support/deployagram.js';
 import { waitFor } from './support/wait-for.js';
 
 /** The Emailer, as the application calls it. Nock stubs this address in-process, so nothing listens here. */
 const EMAILER_BASE_URL = 'http://localhost:9050';
 const EMAIL_PATH = '/Emailer/email';
+/** The name the Emailer has in Deployagram, shown on the diagram. */
+const EMAILER_CALLEE = 'ORG_ctm_01m2zttafctbr81r36aem7z8qw:Emailer';
 
 /** The suggestion written to the topic. */
 const SUGGESTION_MESSAGE = {
@@ -53,23 +60,33 @@ interface ReceivedEmail {
 }
 
 describe('SuggestionProcessingTest', () => {
-  let network: StartedNetwork;
   let kafka: StartedKafkaContainer;
   let schemaRegistry: StartedTestContainer;
   let registry: SchemaRegistry;
   let schemaId: number;
   let application: RunningApplication;
   let brokers: string[];
+  let logger: DiagramLoggerClient;
+  let recorder: NockRecorder | undefined;
   let received: ReceivedEmail[] = [];
 
-  afterEach(() => {
+  // Hooks that must run before the Deployagram adapter's: the recorder is flushed before the test's end is
+  // marked, and the application stops before the environment does. Mocha runs hooks in registration order.
+  afterEach(async () => {
+    await recorder?.flush();
+    recorder?.stop();
     nock.cleanAll();
   });
   after(async () => {
     await application?.stop();
     await schemaRegistry?.stop();
     await kafka?.stop();
-    await network?.stop();
+  });
+
+  // Finds or starts the Collector. There is no Proxy: the HTTP calls are stubbed in-process with Nock.
+  const deployagram = useDeployagram({
+    name: 'SuggestionProcessingTest',
+    environment: { proxy: false },
   });
 
   before(async () => {
@@ -78,21 +95,26 @@ describe('SuggestionProcessingTest', () => {
     const kafkaAlias = `dontforget-kafka-${suffix}`;
     const registryAlias = `dontforget-schema-registry-${suffix}`;
 
-    network = await new Network().start();
-    kafka = await startKafka(network, kafkaAlias);
+    kafka = await startKafka(kafkaAlias);
     brokers = brokersOf(kafka);
     await waitUntilBrokerReady(brokers);
     await createTopic(brokers, SUGGESTIONS_TOPIC);
 
-    schemaRegistry = await startSchemaRegistry(network, registryAlias, kafkaAlias);
+    schemaRegistry = await startSchemaRegistry(registryAlias, kafkaAlias);
     const schemaRegistryUrl = schemaRegistryUrlOf(schemaRegistry);
     registry = new SchemaRegistry({ host: schemaRegistryUrl });
     schemaId = await registerSuggestionSchema(registry);
+
+    // The Collector reads each consumed record from the broker and decodes it with the registry.
+    logger = new DiagramLoggerClient({ baseUrl: deployagram.collectorUrl });
+    await logger.configureKafkaBroker(networkBootstrapServersOf(kafkaAlias));
+    await logger.configureSchemaRegistry(networkSchemaRegistryUrlOf(registryAlias));
 
     application = await startApplication({
       kafkaBrokers: brokers,
       schemaRegistryUrl,
       emailerBaseUrl: EMAILER_BASE_URL,
+      wrapEachMessage: (handler) => recordConsumedMessages({ logger, consumingApp: 'DontForget' }, handler),
     });
   }, { timeout: 180_000 });
 
@@ -109,6 +131,7 @@ describe('SuggestionProcessingTest', () => {
         body: JSON.parse(body),
       });
     });
+    recorder = recordNock(scope, { logger, caller: 'DontForget', callee: EMAILER_CALLEE });
   });
 
   it('messageIsProcessed', async () => {
